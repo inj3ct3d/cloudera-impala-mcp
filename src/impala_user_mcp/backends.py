@@ -21,6 +21,7 @@ class AuthError(Exception):
 class Backend(Protocol):
     def verify(self, username: str, password: str) -> None: ...
     def run(self, username: str, password: str, sql: str, max_rows: int) -> dict[str, Any]: ...
+    def run_as(self, username: str, sql: str, max_rows: int) -> dict[str, Any]: ...
 
 
 def _result(columns: list[str], rows: list[tuple], max_rows: int, more: bool) -> dict[str, Any]:
@@ -78,9 +79,24 @@ class ImpalaBackend:
             raise
 
     def run(self, username: str, password: str, sql: str, max_rows: int) -> dict[str, Any]:
-        conn = self._connect(username, password)
+        return self._query(self._connect(username, password), None, sql, max_rows)
+
+    def run_as(self, username: str, sql: str, max_rows: int) -> dict[str, Any]:
+        """Connect as the service account and delegate to `username` (needs authorized_proxy_user_config)."""
+        svc, pw = os.getenv("IMPALA_SERVICE_USER", ""), os.getenv("IMPALA_SERVICE_PASSWORD", "")
+        if not svc or not pw:
+            raise RuntimeError("IMPALA_SERVICE_USER / IMPALA_SERVICE_PASSWORD are not set on the gateway")
+        return self._query(self._connect(svc, pw), username, sql, max_rows)
+
+    @staticmethod
+    def _query(conn, doas: str | None, sql: str, max_rows: int) -> dict[str, Any]:
         try:
-            cur = conn.cursor()
+            cur = conn.cursor(configuration={"impala.doas.user": doas}) if doas else conn.cursor()
+            if doas:  # fail closed: never return data that was read as the service account
+                cur.execute("SELECT effective_user()")
+                actual = str(cur.fetchall()[0][0])
+                if actual.split("@")[0].lower() != doas.lower():
+                    raise RuntimeError(f"Impala delegation is not active (expected {doas}, got {actual})")
             cur.execute(sql)
             if not cur.description:
                 return _result([], [], max_rows, False)
@@ -140,6 +156,9 @@ class MockBackend:
 
     def run(self, username: str, password: str, sql: str, max_rows: int) -> dict[str, Any]:
         self.verify(username, password)
+        return self.run_as(username, sql, max_rows)
+
+    def run_as(self, username: str, sql: str, max_rows: int) -> dict[str, Any]:
         s = sql.strip()
         low = s.lower()
         if low == "show databases":
