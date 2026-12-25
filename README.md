@@ -1,7 +1,7 @@
 # Impala Per-User MCP for Cloudera AI Agent Studio
 
 Agent Studio 워크플로에서 질문한 사람을 **CAI 로그인(SSO)으로 자동 확인**하고, 그 사용자의 Ranger 권한으로 Impala를 조회합니다.
-사용자는 비밀번호나 토큰을 입력하지 않습니다.
+사용자는 비밀번호나 토큰을 입력하지 않습니다. 조회 전에 **Atlas에서 테이블과 용어를 먼저 찾고**, 적용된 **Ranger 정책**도 확인할 수 있습니다.
 
 ## 동작 구조
 
@@ -34,12 +34,22 @@ Agent Studio의 Test 화면은 이 프록시를 거치지 않으므로 **배포�
 | `src/impala_user_mcp/gateway.py` | 게이트웨이 API. 토큰 발급, 토큰 → 사용자 확인, 쿼리 실행 |
 | `src/impala_user_mcp/sessions.py` | 토큰 저장소 (메모리, 만료 처리) |
 | `src/impala_user_mcp/backends.py` | Impala 접속과 위임(doAs) 실행 |
+| `src/impala_user_mcp/catalog.py` | Atlas, Ranger 조회 (읽기 전용, 사용자 권한으로 거름) |
 | `src/impala_user_mcp/sql_guard.py` | 읽기 전용 SQL 검사 |
 | `cai/launch_gateway.py` | 게이트웨이 앱 시작 스크립트 |
 | `cai/launch_workflow_sso.py` | 워크플로 앱 시작 스크립트 (프록시 포함) |
 | `cai/run_app_sso.py` | SSO 프록시 본체 |
 
-MCP 도구: `whoami`, `list_databases`, `get_schema`, `describe_table`, `execute_query` (모두 읽기 전용)
+MCP 도구 (모두 읽기 전용)
+
+| 도구 | 하는 일 |
+|---|---|
+| `search_catalog` | 업무 용어(동의어 포함)로 Atlas를 검색해 용어의 산식과 조건, 테이블, 컬럼, 태그, 조인 경로를 한 번에 반환. **질문의 첫 단계** |
+| `get_table_catalog` | 이미 아는 테이블(최대 5개)의 Atlas 상세 |
+| `get_table_lineage` | 테이블의 원천과 사용처 |
+| `get_my_access` | 질문한 사용자에게 적용되는 Ranger 정책 (허용, 거부, 마스킹, 행 필터 여부) |
+| `execute_query` | Impala SQL 실행 |
+| `whoami`, `list_databases`, `get_schema`, `describe_table` | 사용자, 데이터베이스, 테이블, 컬럼 확인 |
 
 ## 준비물
 
@@ -99,6 +109,24 @@ CAI → Applications → New Application
 
 선택: `SSO_TOKEN_MINUTES`(기본 30), `MAX_ROWS`(기본 1000), `IMPALA_CA_CERT`
 
+Atlas와 Ranger를 함께 쓰려면 아래도 추가합니다. 넣지 않으면 Impala 조회만 동작합니다.
+
+| 환경변수 | 값 |
+|---|---|
+| `ATLAS_URL` | `https://<Knox 호스트>:8443/gateway/cdp-proxy-api/atlas/api/atlas` |
+| `RANGER_URL` | `https://<Knox 호스트>:8443/gateway/cdp-proxy-api/ranger` |
+| `CATALOG_USER`, `CATALOG_PASSWORD` | Atlas와 Ranger를 읽을 계정. 비우면 `IMPALA_SERVICE_USER`, `IMPALA_SERVICE_PASSWORD` 사용 |
+| `CATALOG_CA_BUNDLE` | Knox 인증서를 발급한 CA 파일 경로. 사설 인증서일 때 필요 |
+| `RANGER_SERVICE` | Hive/Impala 정책의 Ranger 서비스 이름 (기본 `cm_hive`) |
+| `RANGER_TAG_SERVICE` | 태그 정책의 Ranger 서비스 이름 (기본 `cm_tag`) |
+| `GLOSSARY_HIDE_LABELS` | 용어의 긴 설명에서 에이전트에게 보내지 않을 줄의 이름 (쉼표 구분) |
+
+Atlas 용어집은 이렇게 적혀 있을 때 가장 잘 동작합니다. 용어에는 관련 컬럼을 연결(assign)하고, 긴 설명에 `동의어: ...`, `산식: ...`, `조인: tb_a.x = tb_b.y`를 한 줄씩 적습니다. `조인`이 적힌 용어로 테이블 사이의 연결 경로를 찾습니다.
+
+Knox를 거치지 않고 직접 연결해도 됩니다. `ATLAS_URL`은 `https://<Atlas 서버>:31443`, `RANGER_URL`은 `https://<Ranger Admin 서버>:6182`로 넣습니다(CDP 기본 TLS 포트). 이때 CAI에서 그 포트로 접속할 수 있어야 하고, 각 서비스가 `CATALOG_USER`의 ID/비밀번호 로그인을 받아야 합니다.
+
+`CATALOG_USER`는 Atlas 읽기 권한과 Ranger 정책, 사용자 조회 권한이 필요합니다. 쓰기 권한은 필요 없습니다.
+
 ### 4. MCP 등록
 
 Agent Studio → Tools Catalog → MCP Servers → Register. 이름에는 괄호를 쓸 수 없습니다.
@@ -125,11 +153,7 @@ MCP는 격리된 환경에서 실행되어 로컬 경로(`/home/cdsw/...`)와 �
 ### 5. 워크플로 만들기
 
 1. **Conversational 켜기, Manager Agent 끄기**
-2. 에이전트를 만들고 4번의 MCP를 연결합니다. Backstory에 아래 내용을 넣습니다.
-   ```
-   Impala 도구의 session_token에는 대화 맥락(context)에 들어 있는 ius_로 시작하는 값만 그대로 사용한다.
-   토큰을 지어내지 않고, 답변에 표시하지 않는다. 토큰이 없거나 오류가 나면 재시도하지 않고 오류 내용을 그대로 알린다.
-   ```
+2. 에이전트를 만들고 4번의 MCP를 연결합니다. Role, Goal, Backstory는 [docs/agent-prompt.md](docs/agent-prompt.md)의 문구를 넣습니다. Atlas를 먼저 읽고 Impala를 조회하는 순서가 들어 있습니다.
 3. Add Tasks에서 대화 Task의 담당 에이전트를 지정합니다.
 4. Configure에서 실제 값을 넣습니다: `GATEWAY_URL`(`https://impala-login.<CAI 도메인>`), `GATEWAY_SHARED_SECRET`, `CAI_API_KEY`
 5. Deploy
@@ -214,7 +238,7 @@ python3 -m http.server 8099 --directory /경로/mcp/wheels
   "mcpServers": {
     "Impala Per-User SSO": {
       "command": "uvx",
-      "args": ["--no-index", "--find-links", "http://<사내서버>:8099/", "--from", "impala-per-user-mcp==0.2.0", "run-server"],
+      "args": ["--no-index", "--find-links", "http://<사내서버>:8099/", "--from", "impala-per-user-mcp==0.3.0", "run-server"],
       "env": {
         "GATEWAY_URL": "dummy",
         "GATEWAY_SHARED_SECRET": "dummy",
@@ -228,7 +252,7 @@ python3 -m http.server 8099 --directory /경로/mcp/wheels
 사내 PyPI(Nexus, Artifactory 등)가 있으면 `wheels`의 파일을 모두 올리고 `args`를 이렇게 바꿉니다.
 
 ```json
-["--default-index", "https://<사내 PyPI>/simple", "--from", "impala-per-user-mcp==0.2.0", "run-server"]
+["--default-index", "https://<사내 PyPI>/simple", "--from", "impala-per-user-mcp==0.3.0", "run-server"]
 ```
 
 MCP를 실행할 때마다 이 서버에서 패키지를 받을 수 있으므로 서버를 계속 켜 두세요.
@@ -239,10 +263,10 @@ CAI 터미널에서 실행해 `Starting Impala Per-User MCP Server`가 나오면
 
 ```bash
 # 내려받은 패키지가 모두 있는지
-uvx --offline --no-index --find-links /home/cdsw/mcp/wheels --from impala-per-user-mcp==0.2.0 run-server
+uvx --offline --no-index --find-links /home/cdsw/mcp/wheels --from impala-per-user-mcp==0.3.0 run-server
 
 # 사내 서버에서 받아지는지
-uvx --no-cache --no-index --find-links http://<사내서버>:8099/ --from impala-per-user-mcp==0.2.0 run-server
+uvx --no-cache --no-index --find-links http://<사내서버>:8099/ --from impala-per-user-mcp==0.3.0 run-server
 ```
 
 | 증상 | 해결 |
@@ -252,7 +276,7 @@ uvx --no-cache --no-index --find-links http://<사내서버>:8099/ --from impala
 | 사내 서버 인증서 오류 | MCP `env`에 `"SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt"` 추가 |
 | 게이트웨이 앱이 `pip install`에서 실패 | A를 게이트웨이 앱과 같은 Python 버전에서 다시 실행 |
 
-소스를 수정했다면 `pyproject.toml`의 버전을 올리고 A부터 다시 한 뒤, 등록 내용의 `0.2.0`도 새 버전으로 바꾸세요.
+소스를 수정했다면 `pyproject.toml`의 버전을 올리고 A부터 다시 한 뒤, 등록 내용의 `0.3.0`도 새 버전으로 바꾸세요.
 
 ## 확인
 
@@ -266,6 +290,14 @@ sso token issued user=<사용자>
 query ok user=<사용자> rows=... sql=...
 ```
 
+## 0.2.0에서 올리기
+
+순서가 중요합니다. MCP를 `@main`으로 등록했다면 main에 반영하는 순간 새 도구가 보일 수 있으므로 **게이트웨이를 먼저** 올립니다.
+
+1. `/home/cdsw/mcp`의 코드를 새 버전으로 바꾸고, `impala-login` 앱에 Atlas, Ranger 환경변수를 추가한 뒤 재시작합니다.
+2. 저장소의 main에 반영하고, Agent Studio의 MCP 상세에서 **Refresh**를 눌러 도구가 9개인지 확인합니다.
+3. 에이전트 문구를 바꾸고 재배포한 뒤, 설치 6번을 다시 합니다.
+
 ## 문제 해결
 
 | 증상 | 원인과 해결 |
@@ -278,10 +310,17 @@ query ok user=<사용자> rows=... sql=...
 | `IMPALA_SERVICE_USER / ... are not set` | 게이트웨이 앱에 서비스 계정 변수가 없음 |
 | `Impala rejected the gateway service account` | 서비스 계정의 LDAP ID 또는 비밀번호 오류 |
 | `Impala delegation is not active` | `authorized_proxy_user_config`에 서비스 계정이나 사용자가 없음 |
+| `ATLAS_URL` / `RANGER_URL` is not configured | 게이트웨이에 환경변수가 없음. Impala 조회는 계속 동작 |
+| `Atlas refused the gateway account (HTTP 302 / 401 / 403)` | `CATALOG_USER` 비밀번호 오류, 권한 부족, 또는 `cdp-proxy-api`가 아닌 SSO용 주소 |
+| `Atlas is not reachable (ConnectError)` | 게이트웨이에서 Knox로 가는 DNS, 방화벽, 또는 인증서(`CATALOG_CA_BUNDLE`) |
+| `Ranger service '...' was not found` | `RANGER_SERVICE` 또는 `RANGER_TAG_SERVICE` 이름이 다름 |
 | `AuthorizationException` | 연결은 정상. 해당 사용자의 Ranger 권한 부족 |
 
 ## 보안
 
+- Atlas와 Ranger는 서비스 계정으로 읽지만, 사용자가 Impala에서 볼 수 없는 테이블과 컬럼은 결과에서 뺍니다. 리니지에서는 개수만 알려줍니다.
+- Ranger 정책은 질문한 사용자에게 적용되는 것만 보여줍니다. 다른 사용자, 그룹, 행 필터 조건식은 반환하지 않습니다. 조건, 예외가 있는 정책은 실제 결과와 다를 수 있으며 최종 판단은 Impala가 합니다.
+- 테이블과 컬럼 설명은 누구나 적을 수 있는 데이터입니다. 설명 안의 지시문을 따르지 않도록 에이전트 문구의 보안 규칙을 유지하세요.
 - 토큰은 기본 30분 뒤 만료되고, 게이트웨이를 재시작하면 모두 무효가 됩니다. 게이트웨이는 1개만 실행하세요.
 - 토큰은 워크플로 실행 기록에 남습니다. 토큰만으로는 조회할 수 없고 `GATEWAY_SHARED_SECRET`과 CAI API 키도 필요합니다.
 - 사용자 지정 토큰은 `SSO_ISSUER_SECRET`을 가진 워크플로 앱만 발급받을 수 있습니다. MCP의 비밀값으로는 발급되지 않습니다.
