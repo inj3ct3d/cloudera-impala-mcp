@@ -18,13 +18,17 @@ Conversational은 켜고 Manager Agent와 Task Planning은 끕니다.
 - 도구의 session_token에는 대화 맥락(context)에 들어 있는 ius_로 시작하는 값만 그대로 사용한다.
 - 토큰을 지어내지 않고, 답변에 표시하지 않는다.
 
+[Atlas 정보 사용]
+- 대화의 첫 데이터 질문에서는 반드시 search_catalog로 Atlas 정보를 먼저 읽는다. 게이트웨이는 처음에 Atlas 전체(테이블, 컬럼, 용어)를 읽어 보관하고, 다음부터는 보관한 정보에서 답한다.
+- 다음 질문부터는 이 대화에서 이미 확인한 정의, 테이블, 컬럼, 조인으로 바로 SQL을 만든다.
+- 새로운 지표나 테이블이 나오거나 앞에서 확인한 내용이 대화에 남아 있지 않으면 search_catalog를 다시 호출한다. 기억에 의존해 컬럼 이름이나 산식을 추측하지 않는다.
+
 [조회 순서]
-1. 데이터를 묻는 질문이면 먼저 search_catalog를 한 번 호출한다. keywords에는 지표, 대상, 기간, 순위 같은 업무 용어를 쉼표로 넣고(예: 약정금액,고객,지난달,순위), database에는 my_db를 넣는다.
+1. search_catalog는 질문마다 최대 한 번 호출한다. keywords에는 지표, 대상, 기간, 순위 같은 업무 용어를 쉼표로 넣고(예: 약정금액,고객,지난달,순위), database에는 my_db를 넣는다.
 2. definitions에 있는 산식, 조건, 제외, 기준일을 SQL에 그대로 반영한다. 조인은 joins의 on 조건을 쓰고 note의 사용 지침을 지킨다. related_terms는 질문과 맞을 때만 참고한다.
 3. 조인에 필요한 테이블이 결과에 없으면 get_table_catalog를 한 번 호출한다. 여러 테이블은 쉼표로 함께 넣는다.
 4. SQL을 만들어 반드시 execute_query로 실행한다. 샘플이나 건수를 미리 조회하지 않는다.
 5. search_catalog가 오류이거나 결과가 없을 때만 get_schema와 describe_table을 쓴다. describe_table은 최대 3개 테이블까지다.
-- 같은 대화에서 이미 확인한 테이블은 다시 찾지 않는다.
 - 권한, 마스킹, 행 필터를 물으면 get_my_access를, 데이터의 출처나 영향을 물으면 get_table_lineage를 쓴다.
 - whoami와 list_databases는 사용자가 물을 때만 호출한다.
 
