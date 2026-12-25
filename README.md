@@ -53,6 +53,8 @@ MCP 도구: `whoami`, `list_databases`, `get_schema`, `describe_table`, `execute
 
 ## 설치
 
+인터넷이 안 되는 환경이면 [폐쇄망에서 설치하기](#폐쇄망에서-설치하기)를 함께 보세요.
+
 ### 1. Impala 위임 확인
 
 CDW → Impala Virtual Warehouse → **Configurations → Impala Coordinator → `flagfile`** 에서 확인합니다.
@@ -147,6 +149,110 @@ CAI → Applications → `Workflow: <워크플로 이름>` → Settings
 | `SSO_ISSUER_SECRET` | 비밀값 2 |
 
 > **워크플로를 재배포하면 이 앱이 새로 만들어져 6번 설정이 초기화됩니다.** 재배포할 때마다 6번을 다시 하세요.
+
+## 폐쇄망에서 설치하기
+
+인터넷이 되는 PC에서 소스와 패키지를 모두 내려받아 폐쇄망으로 옮깁니다. 위 설치 순서에서 **2, 3, 4번만** 아래 내용으로 바꾸고, 나머지는 그대로 진행하세요.
+
+> Agent Studio 3.0.0은 MCP를 격리된 환경에서 실행하므로 `/home/cdsw/...` 같은 로컬 폴더를 MCP 등록에 쓸 수 없습니다.
+> 그래서 내려받은 패키지를 **폐쇄망 안의 웹 서버나 사내 PyPI**에 올려두고 그 주소로 등록합니다.
+
+### A. 인터넷이 되는 PC에서 내려받기
+
+Linux x86_64, 그리고 게이트웨이 앱과 **같은 Python 버전**(예: 3.10)에서 실행합니다.
+
+```bash
+git clone https://github.com/violetamineral/cloudera-impala-mcp.git mcp
+cd mcp
+
+# 게이트웨이와 MCP 패키지, 의존 패키지
+python3.10 -m pip wheel ".[gateway]" -w wheels
+python3.10 -m pip download hatchling -d wheels
+
+# Agent Studio가 다른 Python으로 MCP를 실행할 때 필요한 패키지
+for v in 3.10 3.11 3.12 3.13 3.14; do
+  python3.10 -m pip download "mcp>=1.9.4,<2" "httpx>=0.27" -d wheels \
+    --only-binary=:all: --python-version $v \
+    --platform manylinux2014_x86_64 --platform manylinux_2_28_x86_64
+done
+
+cd .. && tar czf mcp-offline.tar.gz mcp
+```
+
+### B. 폐쇄망에 풀기 (2번 대신)
+
+`mcp-offline.tar.gz`를 CAI 프로젝트의 Files → Upload로 올린 뒤 터미널에서 실행합니다.
+
+```bash
+cd /home/cdsw && tar xzf mcp-offline.tar.gz
+ls /home/cdsw/mcp/wheels | grep impala_per_user_mcp   # 파일이 보이면 정상
+```
+
+### C. 게이트웨이 앱 (3번에 추가)
+
+3번의 환경변수에 아래 두 개를 더 넣으면 인터넷 대신 `wheels` 폴더에서 설치합니다.
+
+| 환경변수 | 값 |
+|---|---|
+| `PIP_NO_INDEX` | `1` |
+| `PIP_FIND_LINKS` | `/home/cdsw/mcp/wheels` |
+
+SSO 프록시(`run_app_sso.py`)는 Python 기본 기능만 쓰므로 따로 설치할 것이 없습니다.
+
+### D. MCP 등록 (4번 대신)
+
+먼저 `wheels` 폴더를 Agent Studio에서 접속할 수 있는 사내 서버에 올립니다. 로그인 없이 열리는 주소여야 합니다. 간단히 확인할 때는 사내 서버에서 이렇게 띄울 수 있습니다.
+
+```bash
+python3 -m http.server 8099 --directory /경로/mcp/wheels
+```
+
+`<사내서버>`를 실제 주소로 바꿔 등록합니다. 주소 끝의 `/`를 빼지 마세요.
+
+```json
+{
+  "mcpServers": {
+    "Impala Per-User SSO": {
+      "command": "uvx",
+      "args": ["--no-index", "--find-links", "http://<사내서버>:8099/", "--from", "impala-per-user-mcp==0.2.0", "run-server"],
+      "env": {
+        "GATEWAY_URL": "dummy",
+        "GATEWAY_SHARED_SECRET": "dummy",
+        "CAI_API_KEY": "dummy"
+      }
+    }
+  }
+}
+```
+
+사내 PyPI(Nexus, Artifactory 등)가 있으면 `wheels`의 파일을 모두 올리고 `args`를 이렇게 바꿉니다.
+
+```json
+["--default-index", "https://<사내 PyPI>/simple", "--from", "impala-per-user-mcp==0.2.0", "run-server"]
+```
+
+MCP를 실행할 때마다 이 서버에서 패키지를 받을 수 있으므로 서버를 계속 켜 두세요.
+
+### E. 등록 전에 확인
+
+CAI 터미널에서 실행해 `Starting Impala Per-User MCP Server`가 나오면 정상입니다. `Ctrl+C`로 끕니다.
+
+```bash
+# 내려받은 패키지가 모두 있는지
+uvx --offline --no-index --find-links /home/cdsw/mcp/wheels --from impala-per-user-mcp==0.2.0 run-server
+
+# 사내 서버에서 받아지는지
+uvx --no-cache --no-index --find-links http://<사내서버>:8099/ --from impala-per-user-mcp==0.2.0 run-server
+```
+
+| 증상 | 해결 |
+|---|---|
+| `No solution found` 또는 `no wheels with a matching Python` | 오류에 나온 Python 버전을 A의 `for` 목록에 넣고 다시 내려받기 |
+| Python을 내려받으려다 실패 | MCP `env`에 `"UV_PYTHON_DOWNLOADS": "never"`를 추가해 설치된 Python만 사용 |
+| 사내 서버 인증서 오류 | MCP `env`에 `"SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt"` 추가 |
+| 게이트웨이 앱이 `pip install`에서 실패 | A를 게이트웨이 앱과 같은 Python 버전에서 다시 실행 |
+
+소스를 수정했다면 `pyproject.toml`의 버전을 올리고 A부터 다시 한 뒤, 등록 내용의 `0.2.0`도 새 버전으로 바꾸세요.
 
 ## 확인
 
