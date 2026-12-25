@@ -1,232 +1,184 @@
 # Impala Per-User MCP for Cloudera AI Agent Studio
 
-[cloudera/iceberg-mcp-server](https://github.com/cloudera/iceberg-mcp-server)는 `IMPALA_USER/IMPALA_PASSWORD`가 env로 **고정**되어 있어서,
-Agent Studio에 배포하면 모든 사용자가 같은 LDAP 계정으로 쿼리합니다 → Ranger 사용자별 권한 적용 불가.
+Agent Studio 워크플로에서 질문한 사람을 **CAI 로그인(SSO)으로 자동 확인**하고, 그 사용자의 Ranger 권한으로 Impala를 조회합니다.
+사용자는 비밀번호나 토큰을 입력하지 않습니다.
 
-이 프로젝트는 **앱에 접속한 사용자 본인의 LDAP ID/PW**로 Impala 쿼리를 실행합니다.
-
-## 왜 이런 구조인가
-
-Agent Studio(소스 확인 결과)의 제약:
-- MCP는 **stdio(`uvx`/`npx`)만 지원**, env는 배포 시점에 고정
-- 배포된 workflow 앱 → model 호출 시 `kickoff_inputs`만 전달, **접속 사용자 정보는 전달하지 않음**
-
-그래서 비밀번호를 env/프롬프트에 넣지 않고, **로그인 게이트웨이**가 비밀번호를 보관하고 LLM에는 **만료되는 세션 토큰만** 보이게 합니다.
+## 동작 구조
 
 ```
- 사용자 브라우저 (CAI SSO)
-   │ ① ID/PW 로그인                       ┌─────────────────────────────┐
-   ├────────────────────────────────────▶ │ Impala Login Gateway        │
-   │ ② 세션 토큰 ius_xxx 발급              │  (CAI Application)          │
-   │                                      │  - LDAP 검증 (Impala 접속)  │
-   │ ③ workflow 입력에 토큰 + 질문         │  - PW는 메모리에만 암호화 보관│
-   ▼                                      │  - 토큰→사용자로 쿼리 실행   │──▶ Impala / CDW
- Agent Studio 배포 앱 → Workflow Model    └─────────────▲───────────────┘     (Ranger: 사용자별 권한)
-   └─ CrewAI Agent ── stdio ── run-server (이 MCP) ─────┘
-                       tool(session_token, query)   ④ HTTPS + X-Gateway-Key
+사용자 (CAI SSO 로그인 상태)
+  │ 질문
+  ▼
+워크플로 앱 + SSO 프록시 (cai/run_app_sso.py)
+  │ ① Remote-User 헤더로 사용자 확인
+  │ ② 게이트웨이에서 임시 토큰 발급 (/api/issue)
+  │ ③ 토큰을 대화 context에 자동 첨부
+  ▼
+Agent Studio 워크플로 모델 ── MCP (run-server)
+                              │ ④ 토큰 + SQL
+                              ▼
+게이트웨이 앱 impala-login (impala_user_mcp.gateway)
+  │ ⑤ 서비스 계정으로 접속, impala.doas.user = 질문한 사용자
+  ▼
+Impala (CDW) ── Ranger 권한은 질문한 사용자 기준
 ```
 
-| 구성요소 | 위치 | 역할 |
-|---|---|---|
-| `impala_user_mcp.gateway` | CAI Application | 로그인 페이지, 토큰 발급, 사용자 계정으로 쿼리 실행 |
-| `impala_user_mcp.mcp_server` (`run-server`) | Agent Studio MCP (uvx) | 인증정보 없음. 토큰+SQL을 게이트웨이로 전달 |
+Agent Studio는 접속한 사용자를 MCP에 전달하지 않습니다. 그래서 배포된 워크플로 앱 앞에 작은 프록시를 두어 사용자를 확인합니다.
+Agent Studio의 Test 화면은 이 프록시를 거치지 않으므로 **배포된 앱에서만** 동작합니다.
 
-MCP tools: `whoami`, `list_databases`, `get_schema`, `describe_table`, `execute_query` (모두 `session_token` 인자 필수, read-only)
+## 파일
 
----
+| 파일 | 역할 |
+|---|---|
+| `src/impala_user_mcp/mcp_server.py` | Agent Studio가 실행하는 MCP. 인증정보 없이 토큰과 SQL만 전달 |
+| `src/impala_user_mcp/gateway.py` | 게이트웨이 API. 토큰 발급, 토큰 → 사용자 확인, 쿼리 실행 |
+| `src/impala_user_mcp/sessions.py` | 토큰 저장소 (메모리, 만료 처리) |
+| `src/impala_user_mcp/backends.py` | Impala 접속과 위임(doAs) 실행 |
+| `src/impala_user_mcp/sql_guard.py` | 읽기 전용 SQL 검사 |
+| `cai/launch_gateway.py` | 게이트웨이 앱 시작 스크립트 |
+| `cai/launch_workflow_sso.py` | 워크플로 앱 시작 스크립트 (프록시 포함) |
+| `cai/run_app_sso.py` | SSO 프록시 본체 |
 
-## 1. 로컬 데모 (클러스터 없이)
+MCP 도구: `whoami`, `list_databases`, `get_schema`, `describe_table`, `execute_query` (모두 읽기 전용)
 
-Mock Impala(sqlite): `alice`=sales만, `bob`=sales+hr 권한.
+## 준비물
+
+- Agent Studio가 설치된 CAI 프로젝트 (Agent Studio 3.0.0에서 확인)
+- Impala Virtual Warehouse와 그 설정을 볼 수 있는 권한
+- 위임이 허용된 LDAP 서비스 계정
+- CAI API 키 (애플리케이션 접속 권한 포함)
+- `openssl rand -hex 32`로 만든 **서로 다른** 비밀값 2개: `GATEWAY_SHARED_SECRET`, `SSO_ISSUER_SECRET`
+
+비밀값은 Git, 채팅, 문서에 적지 말고 각 앱의 환경변수에만 넣으세요.
+
+## 설치
+
+### 1. Impala 위임 확인
+
+CDW → Impala Virtual Warehouse → **Configurations → Impala Coordinator → `flagfile`** 에서 확인합니다.
+
+```
+authorized_proxy_user_config=<서비스계정>=<사용자1>,<사용자2>
+```
+
+값을 바꾸면 Virtual Warehouse가 재시작될 수 있습니다. 여러 계정은 `;`로 구분합니다.
+
+### 2. 코드 받기
+
+Agent Studio와 **같은 프로젝트**의 터미널에서 실행합니다.
 
 ```bash
-uv sync --extra gateway
-uv run python scripts/demo_local.py      # 게이트웨이 + stdio MCP 실제 호출 경로 end-to-end
-uv run pytest -q                          # 18 tests
+git clone https://github.com/violetamineral/cloudera-impala-mcp.git /home/cdsw/mcp
 ```
 
-결과 예시:
-```
-[alice  -> hr] Error (422): Query failed: AuthorizationException: User 'alice' does not have privileges to access: hr
-[bob    -> hr] {"username": "bob", "columns": ["name", "salary"], "rows": [["Kim", 9000], ["Lee", 8500]], ...}
-[bob   DROP] Error (400): Only read-only queries are allowed ...
-```
+다른 경로에 받으면 두 앱에 환경변수 `MCP_HOME`을 추가하세요.
 
-로그인 화면을 브라우저로 보려면:
-```bash
-IMPALA_BACKEND=mock GATEWAY_SHARED_SECRET=demo uv run impala-gateway   # http://127.0.0.1:8090
-```
+### 3. 게이트웨이 앱 만들기
 
----
-
-## 2. CAI 배포
-
-### 2-0. 코드 준비
-이 폴더를 **사내 Git**(GitHub Enterprise / GitLab 등, CAI 클러스터에서 접근 가능한 곳)에 push 합니다.
-Agent Studio가 `uvx --from git+https://...`로 설치합니다.
-
-### 2-1. 게이트웨이 CAI Application 생성
-**Agent Studio가 설치된 프로젝트**의 `/home/cdsw/impala-per-user-mcp`에 코드를 올리고 Application을 만듭니다.
-코드를 올리는 방법은 git clone, 또는 Files → Upload로 zip을 올린 뒤 `unzip`입니다 (2-2 Option 2와 같은 폴더를 같이 쓰면 됩니다).
-(workflow pod가 `CDSW_APIV2_KEY`로 이 앱을 호출하므로, 같은 프로젝트가 가장 간단합니다.)
+CAI → Applications → New Application
 
 | 항목 | 값 |
 |---|---|
 | Name / Subdomain | `impala-login` |
-| Script | `impala-per-user-mcp/cai/launch_gateway.py` |
-| Runtime | Python 3.10+ (Workbench), 1 vCPU / 2 GB |
-| Allow Unauthenticated Access | **끄기** (CAI SSO + `Remote-User` 헤더 사용) |
+| Script | `mcp/cai/launch_gateway.py` |
+| Runtime | PBJ Workbench, Python 3.10 이상, 1 vCPU / 2 GB |
+| Allow Unauthenticated Access | **끄기** |
 
-Environment variables:
-
-| 변수 | 예시 | 설명 |
-|---|---|---|
-| `IMPALA_HOST` | `coordinator-xxx.dw-xxx.cloudera.site` | CDW Impala VW 호스트 |
-| `IMPALA_PORT` | `443` | |
-| `IMPALA_HTTP_PATH` | `cliservice` | |
-| `IMPALA_DATABASE` | `default` | |
-| `GATEWAY_SHARED_SECRET` | `openssl rand -hex 32` 결과 | MCP와 동일 값. **필수** |
-| `ENFORCE_SSO_USER_MATCH` | `true` (기본) | CAI 로그인 ID와 LDAP ID가 같아야 로그인 허용 |
-| `SESSION_TTL_MINUTES` / `SESSION_IDLE_MINUTES` | `480` / `60` | 토큰 절대/유휴 만료 |
-| `MAX_ROWS` | `1000` | 결과 최대 행 수 |
-| `IMPALA_CA_CERT` | (선택) | 사설 CA 사용 시 |
-
-> CAI 사용자명과 CDW workload 사용자명이 다르면 `ENFORCE_SSO_USER_MATCH=false`.
-
-### 2-2. Agent Studio에 MCP 등록
-**Tools Catalog → MCP Servers → Register**. 둘 중 하나를 선택하세요.
-
-#### Option 1: Git에서 설치 (운영 배포 권장)
-```json
-{
-  "mcpServers": {
-    "Impala Per-User": {
-      "command": "uvx",
-      "args": ["--from", "git+https://<your-git>/impala-per-user-mcp@main", "run-server"],
-      "env": {
-        "GATEWAY_URL": "",
-        "GATEWAY_SHARED_SECRET": ""
-      }
-    }
-  }
-}
-```
-
-#### Option 2: CAI 프로젝트 로컬 경로에서 실행 (Git 없이)
-1. 코드를 Agent Studio 프로젝트 파일시스템에 올립니다.
-   - 방법 A: CAI 프로젝트 **Files → Upload**로 `impala-per-user-mcp.zip`을 올린 뒤, Session Terminal에서
-     ```bash
-     cd /home/cdsw && unzip -o impala-per-user-mcp.zip    # → /home/cdsw/impala-per-user-mcp
-     ```
-   - 방법 B: Session Terminal에서 `git clone <repo> /home/cdsw/impala-per-user-mcp`
-2. 같은 Terminal에서 실행되는지 먼저 확인합니다 (도구 목록이 뜨면 정상, `Ctrl+C`로 종료):
-   ```bash
-   uvx --from /home/cdsw/impala-per-user-mcp run-server
-   # stderr: Starting Impala Per-User MCP Server (transport=stdio)
-   ```
-3. 등록:
-   ```json
-   {
-     "mcpServers": {
-       "Impala Per-User (local)": {
-         "command": "uvx",
-         "args": ["--from", "/home/cdsw/impala-per-user-mcp", "run-server"],
-         "env": {
-           "GATEWAY_URL": "",
-           "GATEWAY_SHARED_SECRET": ""
-         }
-       }
-     }
-   }
-   ```
-
-> **주의 1:** Agent Studio는 `command`로 **`uvx`/`npx`만 허용**합니다. iceberg-mcp-server README의
-> `"command": "uv", "args": ["--directory", ...]` 형식은 등록 단계에서 거절됩니다. 그래서 `uvx --from <경로>`를 씁니다.
->
-> **주의 2:** 코드를 수정하면 다음 실행 때 자동으로 다시 빌드됩니다 (`[tool.uv] cache-keys`에 `src/**/*.py` 포함).
->
-> **주의 3 (배포 시):** Studio 안에서 테스트할 때는 프로젝트 `/home/cdsw`가 마운트되어 로컬 경로가 보입니다.
-> 하지만 Workbench 2.0.47 이상에서는 **배포된 workflow model**의 root가 배포 디렉터리로 제한되어 `/home/cdsw/impala-per-user-mcp`가
-> 보이지 않을 수 있습니다 (Agent Studio 소스 기준, 실환경 미검증). 배포 후 model 로그에 MCP 실행 실패나 경로 없음 오류가 나오면
-> Option 1(Git)이나 사내 PyPI(`uvx --index-url <사내 PyPI> --from impala-per-user-mcp run-server`)로 바꾸세요.
-
-#### (참고) Agent Studio 외 MCP 클라이언트: Claude Desktop, CAI Session의 LangGraph 등
-`uv`를 직접 쓸 수 있는 클라이언트에서는 원본 README와 같은 형식도 동작합니다:
-```json
-{
-  "mcpServers": {
-    "impala-per-user": {
-      "command": "uv",
-      "args": ["--directory", "/home/cdsw/impala-per-user-mcp", "run", "run-server"],
-      "env": {
-        "GATEWAY_URL": "https://impala-login.<CAI 도메인>",
-        "GATEWAY_SHARED_SECRET": "<secret>",
-        "CAI_API_KEY": "<CAI API key, Session이 아니면 필요>"
-      }
-    }
-  }
-}
-```
-
-#### 공통 env
-- `GATEWAY_URL` = `https://impala-login.<CAI 도메인>` (2-1 앱 URL)
-- `CAI_API_KEY`는 보통 불필요: workflow pod의 `CDSW_APIV2_KEY`로 CAI 앱 프록시를 통과합니다.
-- 사설 CA면 `GATEWAY_CA_BUNDLE=/path/ca.pem` 추가.
-
-### 2-3. Workflow 작성
-Agent에 MCP를 붙이고, **Task description에 `{impala_session}` 입력**을 넣습니다 → 배포 앱에 입력칸이 생깁니다.
-
-Task description 예시:
-```
-사용자 질문: {question}
-
-Impala 도구(list_databases, get_schema, describe_table, execute_query)를 호출할 때
-session_token 인자에는 반드시 다음 값을 그대로 넣으세요: {impala_session}
-권한 오류(AuthorizationException)가 나면 다른 방법을 시도하지 말고 "해당 데이터에 대한 권한이 없습니다"라고 답하세요.
-```
-Agent backstory에도 "session_token은 사용자 입력값만 사용, 임의 생성 금지" 한 줄을 넣는 것을 권장합니다.
-
-### 2-4. Workflow 배포
-Deploy 시 MCP env에 `GATEWAY_URL`, `GATEWAY_SHARED_SECRET` 실제 값을 입력합니다.
-
-### 2-5. 최종 사용자 흐름
-1. `https://impala-login.<CAI 도메인>` 접속 → CAI SSO 사용자명이 자동 입력됨 → LDAP 비밀번호 입력
-2. 발급된 `ius_...` 토큰 **복사**
-3. 배포된 workflow 앱에서 `impala_session`에 토큰, `question`에 질문 입력 → 실행
-4. 쿼리는 **본인 LDAP 계정**으로 실행 → Ranger 정책/감사 로그가 사용자별로 남음
-5. 끝나면 게이트웨이에서 **로그아웃**(토큰 즉시 폐기), 아니면 유휴 60분/최대 8시간 후 자동 만료
-
----
-
-## 보안 설계 요약
-
-| 항목 | 처리 |
+| 환경변수 | 값 |
 |---|---|
-| 비밀번호 | 게이트웨이 프로세스 메모리에만 Fernet 암호화 보관. 디스크/LLM/트레이스에 남지 않음 |
-| LLM에 보이는 값 | 세션 토큰만 (256-bit random, 서버엔 SHA-256만 저장) |
-| 토큰 만료 | 절대 TTL + 유휴 timeout, 로그아웃 시 즉시 폐기, LDAP 인증 실패 시 자동 폐기 |
-| API 호출자 제한 | CAI 앱 프록시 인증(API key) + `X-Gateway-Key` shared secret |
-| 사용자 바인딩 | CAI `Remote-User`와 LDAP ID 일치 강제 (옵션) |
-| 로그인 brute-force | 사용자별 5회 실패 시 5분 잠금 |
-| 쿼리 | read-only 1차 필터(단일 statement, SELECT/SHOW/DESCRIBE/WITH/EXPLAIN). **최종 권한은 Ranger** |
-| 감사 | 게이트웨이 로그에 `user / sql / rows / 소요시간` 기록 (비밀번호 미기록) |
+| `IMPALA_HOST` | Virtual Warehouse의 coordinator 호스트 |
+| `IMPALA_PORT` | `443` |
+| `IMPALA_HTTP_PATH` | `cliservice` |
+| `IMPALA_DATABASE` | 기본 데이터베이스 |
+| `IMPALA_SERVICE_USER` | 1번에서 확인한 서비스 계정 |
+| `IMPALA_SERVICE_PASSWORD` | 서비스 계정의 LDAP 비밀번호 |
+| `GATEWAY_SHARED_SECRET` | 비밀값 1 (MCP와 같은 값) |
+| `SSO_ISSUER_SECRET` | 비밀값 2 (워크플로 앱과 같은 값) |
 
-## 제약 / 참고
-- 토큰이 workflow 입력이므로 **Phoenix 트레이스에 토큰 문자열은 남습니다** (비밀번호는 아님). 짧은 TTL + 로그아웃으로 관리하세요.
-- 게이트웨이 재시작 시 모든 세션이 사라집니다(의도된 동작) → 사용자 재로그인.
-- 게이트웨이를 여러 replica로 띄우면 세션이 공유되지 않습니다. 1개 replica로 운영하세요.
-- 쿼리마다 Impala에 새로 접속합니다(LDAP bind 1회/쿼리). 부하가 크면 사용자별 connection 캐시 추가를 고려하세요.
-- **대안 (비밀번호 없이)**: Impala `authorized_proxy_user_config`에 서비스 계정을 proxy user로 등록하고 `impala.doas.user=<Remote-User>`로 impersonation 하는 방식도 가능합니다. 이 경우 사용자는 게이트웨이에 SSO로 접속만 하면 되지만, CDW VW 설정 변경이 필요합니다.
+선택: `SSO_TOKEN_MINUTES`(기본 30), `MAX_ROWS`(기본 1000), `IMPALA_CA_CERT`
 
-## 구조
+### 4. MCP 등록
+
+Agent Studio → Tools Catalog → MCP Servers → Register. 이름에는 괄호를 쓸 수 없습니다.
+
+```json
+{
+  "mcpServers": {
+    "Impala Per-User SSO": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/violetamineral/cloudera-impala-mcp.git@main", "run-server"],
+      "env": {
+        "GATEWAY_URL": "dummy",
+        "GATEWAY_SHARED_SECRET": "dummy",
+        "CAI_API_KEY": "dummy"
+      }
+    }
+  }
+}
 ```
-src/impala_user_mcp/
-  mcp_server.py   # Agent Studio용 stdio MCP (run-server) — 인증정보 없음
-  gateway.py      # CAI Application: 로그인 UI + /api/execute
-  sessions.py     # 토큰/세션 저장소, 로그인 rate limit
-  backends.py     # ImpalaBackend(impyla, LDAP) / MockBackend(sqlite 데모)
-  sql_guard.py    # read-only 검사
-cai/launch_gateway.py   # CAI Application 스크립트
-scripts/demo_local.py   # 로컬 end-to-end 데모
-tests/
+
+MCP는 격리된 환경에서 실행되어 로컬 경로(`/home/cdsw/...`)와 프로젝트의 API 키를 볼 수 없습니다.
+그래서 Git 주소로 등록하고 `CAI_API_KEY`를 따로 넣습니다.
+
+### 5. 워크플로 만들기
+
+1. **Conversational 켜기, Manager Agent 끄기**
+2. 에이전트를 만들고 4번의 MCP를 연결합니다. Backstory에 아래 내용을 넣습니다.
+   ```
+   Impala 도구의 session_token에는 대화 맥락(context)에 들어 있는 ius_로 시작하는 값만 그대로 사용한다.
+   토큰을 지어내지 않고, 답변에 표시하지 않는다. 토큰이 없거나 오류가 나면 재시도하지 않고 오류 내용을 그대로 알린다.
+   ```
+3. Add Tasks에서 대화 Task의 담당 에이전트를 지정합니다.
+4. Configure에서 실제 값을 넣습니다: `GATEWAY_URL`(`https://impala-login.<CAI 도메인>`), `GATEWAY_SHARED_SECRET`, `CAI_API_KEY`
+5. Deploy
+
+### 6. 워크플로 앱에 SSO 프록시 연결
+
+CAI → Applications → `Workflow: <워크플로 이름>` → Settings
+
+- **Script**: `mcp/cai/launch_workflow_sso.py`
+- **Allow Unauthenticated Access**: 끄기
+- 기존 환경변수는 그대로 두고 아래를 추가합니다.
+
+| 환경변수 | 값 |
+|---|---|
+| `GATEWAY_URL` | `https://impala-login.<CAI 도메인>` |
+| `GATEWAY_CA_BUNDLE` | `/etc/ssl/certs/ca-certificates.crt` |
+| `SSO_ISSUER_SECRET` | 비밀값 2 |
+
+> **워크플로를 재배포하면 이 앱이 새로 만들어져 6번 설정이 초기화됩니다.** 재배포할 때마다 6번을 다시 하세요.
+
+## 확인
+
+배포된 워크플로 앱에서 `지금 접속한 사용자와 데이터베이스 목록을 알려줘`라고 질문합니다.
+서로 다른 계정으로 질문해 사용자 이름과 보이는 데이터가 달라지면 정상입니다.
+
+게이트웨이 앱의 Container Logs에는 다음과 같이 남습니다.
+
 ```
+sso token issued user=<사용자>
+query ok user=<사용자> rows=... sql=...
+```
+
+## 문제 해결
+
+| 증상 | 원인과 해결 |
+|---|---|
+| `gateway returned HTTP 302` | MCP에 `CAI_API_KEY`가 없거나 잘못됨 |
+| `Request URL is missing an 'http://'` | `GATEWAY_URL`에 `https://`가 없거나 `dummy`가 그대로 남음 |
+| `Distribution not found at: file:///home/cdsw/...` | MCP를 로컬 경로로 등록함. Git 주소로 등록 |
+| 에이전트가 토큰이 없다고 답함 | Test 화면에서 실행했거나, 재배포로 6번 설정이 초기화됨 |
+| `사용자 토큰 발급 실패: gateway HTTP 401 / 503` | 두 앱의 `SSO_ISSUER_SECRET`이 다르거나, 없거나, `GATEWAY_SHARED_SECRET`과 같음 |
+| `IMPALA_SERVICE_USER / ... are not set` | 게이트웨이 앱에 서비스 계정 변수가 없음 |
+| `Impala rejected the gateway service account` | 서비스 계정의 LDAP ID 또는 비밀번호 오류 |
+| `Impala delegation is not active` | `authorized_proxy_user_config`에 서비스 계정이나 사용자가 없음 |
+| `AuthorizationException` | 연결은 정상. 해당 사용자의 Ranger 권한 부족 |
+
+## 보안
+
+- 토큰은 기본 30분 뒤 만료되고, 게이트웨이를 재시작하면 모두 무효가 됩니다. 게이트웨이는 1개만 실행하세요.
+- 토큰은 워크플로 실행 기록에 남습니다. 토큰만으로는 조회할 수 없고 `GATEWAY_SHARED_SECRET`과 CAI API 키도 필요합니다.
+- 사용자 지정 토큰은 `SSO_ISSUER_SECRET`을 가진 워크플로 앱만 발급받을 수 있습니다. MCP의 비밀값으로는 발급되지 않습니다.
+- 게이트웨이는 조회 전에 `effective_user()`를 확인하고, 위임이 적용되지 않았으면 중단합니다.
+- 운영에서는 `admin` 대신 전용 서비스 계정을 쓰고, 위임 대상을 `*`가 아닌 실제 사용자로 제한하세요.
+- 게이트웨이 첫 화면의 LDAP 로그인은 연결 점검용입니다. 일반 사용자는 쓸 필요가 없습니다.
