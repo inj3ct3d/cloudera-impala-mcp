@@ -1,7 +1,7 @@
 [project]
 name = "impala-per-user-mcp"
-version = "0.1.0"
-description = "Per-user (LDAP) Impala MCP server for Cloudera AI Agent Studio, via a login gateway CAI Application"
+version = "0.2.0"
+description = "Per-user (LDAP) Impala MCP server for Cloudera AI Agent Studio, via CAI SSO and Impala delegation"
 readme = "README.md"
 requires-python = ">=3.10"
 # Base deps = what Agent Studio installs with `uvx` (thin stdio MCP client only).
@@ -24,11 +24,6 @@ gateway = [
 run-server = "impala_user_mcp.mcp_server:main"
 impala-gateway = "impala_user_mcp.gateway:main"
 
-[dependency-groups]
-dev = [
-    "pytest>=8",
-]
-
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
@@ -39,6 +34,3 @@ packages = ["src/impala_user_mcp"]
 # `uvx --from /local/path` re-builds when any of these change (default is pyproject.toml only).
 [tool.uv]
 cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.py" }]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
