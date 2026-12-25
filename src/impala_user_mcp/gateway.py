@@ -8,12 +8,16 @@ Browser (end user, behind CAI SSO):
 MCP server (machine-to-machine, needs X-Gateway-Key):
     POST /api/whoami   {token}
     POST /api/execute  {token, sql}   -> runs as the token's user
+
+Workflow app front proxy (cai/run_app_sso.py, needs X-Issuer-Key, a DIFFERENT secret from the MCP's):
+    POST /api/issue    {username}     -> short-lived token for a user CAI SSO already authenticated
 """
 
 import hmac
 import html
 import logging
 import os
+import re
 import time
 
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request
@@ -155,6 +159,28 @@ def require_gateway_key(x_gateway_key: str = Header(default="")):
         raise HTTPException(401, "Invalid gateway key")
 
 
+def require_issuer_key(x_issuer_key: str = Header(default="")):
+    expected = os.getenv("SSO_ISSUER_SECRET", "")
+    if not expected or expected == os.getenv("GATEWAY_SHARED_SECRET", ""):
+        raise HTTPException(503, "SSO_ISSUER_SECRET is missing or equal to GATEWAY_SHARED_SECRET")
+    if not hmac.compare_digest(x_issuer_key, expected):
+        raise HTTPException(401, "Invalid issuer key")
+
+
+class IssueBody(BaseModel):
+    username: str
+
+
+@app.post("/api/issue", dependencies=[Depends(require_issuer_key)])
+def issue(body: IssueBody):
+    user = body.username.strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._\-]{0,127}", user):
+        raise HTTPException(400, "Unsupported username")
+    token, exp = store.create_delegated(user, int(os.getenv("SSO_TOKEN_MINUTES", "30")) * 60)
+    log.info("sso token issued user=%s", user)
+    return {"token": token, "expires_at": int(exp)}
+
+
 class TokenBody(BaseModel):
     token: str
 
@@ -163,7 +189,7 @@ class ExecuteBody(TokenBody):
     sql: str
 
 
-def _resolve(token: str) -> tuple[str, str, float]:
+def _resolve(token: str) -> tuple[str, str | None, float]:
     s = store.resolve(token)
     if not s:
         raise HTTPException(401, "Impala session token is invalid or expired. Ask the user to log in again.")
@@ -185,8 +211,13 @@ def execute(body: ExecuteBody):
         raise HTTPException(400, str(e))
     t0 = time.time()
     try:
-        result = backend().run(user, password, sql, MAX_ROWS)
+        if password is None:
+            result = backend().run_as(user, sql, MAX_ROWS)
+        else:
+            result = backend().run(user, password, sql, MAX_ROWS)
     except AuthError:
+        if password is None:
+            raise HTTPException(503, "Impala rejected the gateway service account.")
         store.revoke(body.token)  # password changed / locked in LDAP
         raise HTTPException(401, "LDAP authentication failed. Session revoked; ask the user to log in again.")
     except Exception as e:
