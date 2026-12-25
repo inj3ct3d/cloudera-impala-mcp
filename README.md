@@ -119,7 +119,10 @@ Atlas와 Ranger를 함께 쓰려면 아래도 추가합니다. 넣지 않으면 
 | `CATALOG_CA_BUNDLE` | Knox 인증서를 발급한 CA 파일 경로. 사설 인증서일 때 필요 |
 | `RANGER_SERVICE` | Hive/Impala 정책의 Ranger 서비스 이름 (기본 `cm_hive`) |
 | `RANGER_TAG_SERVICE` | 태그 정책의 Ranger 서비스 이름 (기본 `cm_tag`) |
+| `CATALOG_REFRESH_SECONDS` | 보관한 Atlas 정보를 새로 읽는 주기 (기본 3600초) |
 | `GLOSSARY_HIDE_LABELS` | 용어의 긴 설명에서 에이전트에게 보내지 않을 줄의 이름 (쉼표 구분) |
+
+게이트웨이는 시작할 때 Atlas의 테이블, 컬럼, 용어를 모두 읽어 메모리에 보관하고, 이후 조회는 보관한 정보로 답합니다. 주기가 지나면 뒤에서 새로 읽으므로 사용자는 기다리지 않습니다. Atlas 변경을 바로 반영하려면 게이트웨이를 재시작합니다. 로그에 `atlas loaded tables=...`가 나오면 정상입니다.
 
 Atlas 용어집은 이렇게 적혀 있을 때 가장 잘 동작합니다. 용어에는 관련 컬럼을 연결(assign)하고, 긴 설명에 `동의어: ...`, `산식: ...`, `조인: tb_a.x = tb_b.y`를 한 줄씩 적습니다. `조인`이 적힌 용어로 테이블 사이의 연결 경로를 찾습니다.
 
@@ -238,7 +241,7 @@ python3 -m http.server 8099 --directory /경로/mcp/wheels
   "mcpServers": {
     "Impala Per-User SSO": {
       "command": "uvx",
-      "args": ["--no-index", "--find-links", "http://<사내서버>:8099/", "--from", "impala-per-user-mcp==0.3.0", "run-server"],
+      "args": ["--no-index", "--find-links", "http://<사내서버>:8099/", "--from", "impala-per-user-mcp==0.3.1", "run-server"],
       "env": {
         "GATEWAY_URL": "dummy",
         "GATEWAY_SHARED_SECRET": "dummy",
@@ -252,7 +255,7 @@ python3 -m http.server 8099 --directory /경로/mcp/wheels
 사내 PyPI(Nexus, Artifactory 등)가 있으면 `wheels`의 파일을 모두 올리고 `args`를 이렇게 바꿉니다.
 
 ```json
-["--default-index", "https://<사내 PyPI>/simple", "--from", "impala-per-user-mcp==0.3.0", "run-server"]
+["--default-index", "https://<사내 PyPI>/simple", "--from", "impala-per-user-mcp==0.3.1", "run-server"]
 ```
 
 MCP를 실행할 때마다 이 서버에서 패키지를 받을 수 있으므로 서버를 계속 켜 두세요.
@@ -263,10 +266,10 @@ CAI 터미널에서 실행해 `Starting Impala Per-User MCP Server`가 나오면
 
 ```bash
 # 내려받은 패키지가 모두 있는지
-uvx --offline --no-index --find-links /home/cdsw/mcp/wheels --from impala-per-user-mcp==0.3.0 run-server
+uvx --offline --no-index --find-links /home/cdsw/mcp/wheels --from impala-per-user-mcp==0.3.1 run-server
 
 # 사내 서버에서 받아지는지
-uvx --no-cache --no-index --find-links http://<사내서버>:8099/ --from impala-per-user-mcp==0.3.0 run-server
+uvx --no-cache --no-index --find-links http://<사내서버>:8099/ --from impala-per-user-mcp==0.3.1 run-server
 ```
 
 | 증상 | 해결 |
@@ -276,7 +279,7 @@ uvx --no-cache --no-index --find-links http://<사내서버>:8099/ --from impala
 | 사내 서버 인증서 오류 | MCP `env`에 `"SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt"` 추가 |
 | 게이트웨이 앱이 `pip install`에서 실패 | A를 게이트웨이 앱과 같은 Python 버전에서 다시 실행 |
 
-소스를 수정했다면 `pyproject.toml`의 버전을 올리고 A부터 다시 한 뒤, 등록 내용의 `0.3.0`도 새 버전으로 바꾸세요.
+소스를 수정했다면 `pyproject.toml`의 버전을 올리고 A부터 다시 한 뒤, 등록 내용의 `0.3.1`도 새 버전으로 바꾸세요.
 
 ## 확인
 
@@ -295,7 +298,7 @@ query ok user=<사용자> rows=... sql=...
 순서가 중요합니다. MCP를 `@main`으로 등록했다면 main에 반영하는 순간 새 도구가 보일 수 있으므로 **게이트웨이를 먼저** 올립니다.
 
 1. `/home/cdsw/mcp`의 코드를 새 버전으로 바꾸고, `impala-login` 앱에 Atlas, Ranger 환경변수를 추가한 뒤 재시작합니다.
-2. 저장소의 main에 반영하고, Agent Studio의 MCP 상세에서 **Refresh**를 눌러 도구가 9개인지 확인합니다.
+2. 저장소의 main에 반영하고, Agent Studio의 MCP 상세에서 **Actions → Edit MCP Server → Save**를 눌러 도구가 9개인지 확인합니다. 이미 에이전트에 연결된 MCP는 갱신되지 않으므로, 새로 추가하고 기존 것을 지웁니다.
 3. 에이전트 문구를 바꾸고 재배포한 뒤, 설치 6번을 다시 합니다.
 
 ## 문제 해결
