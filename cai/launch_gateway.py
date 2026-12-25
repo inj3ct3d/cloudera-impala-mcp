@@ -1,25 +1,11 @@
-"""CAI Application entry script for the Impala login gateway.
-
-Application settings in CAI:
-    Script:  cai/launch_gateway.py   (path relative to project root)
-    Env:     IMPALA_HOST, GATEWAY_SHARED_SECRET, ... (see README)
-"""
-
+# CAI Application script: login gateway (impala-login)
+# CAI runs this like a notebook, so __file__ is not available and uvicorn must run as its own process.
 import os
 import subprocess
 import sys
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+ROOT = os.getenv("MCP_HOME", "/home/cdsw/mcp")
+PORT = os.environ["CDSW_APP_PORT"]
 
-# Install the package + gateway extras into the application's runtime (quiet, idempotent).
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", f"{ROOT}[gateway]"], check=True)
-
-import uvicorn  # noqa: E402
-
-# CAI applications must listen on 127.0.0.1:$CDSW_APP_PORT; the CAI proxy adds SSO + Remote-User.
-uvicorn.run(
-    "impala_user_mcp.gateway:app",
-    host="127.0.0.1",
-    port=int(os.environ["CDSW_APP_PORT"]),
-    proxy_headers=True,
-)
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", ROOT + "[gateway]"], check=True)
+subprocess.run([sys.executable, "-m", "uvicorn", "impala_user_mcp.gateway:app", "--host", "127.0.0.1", "--port", PORT, "--proxy-headers"], check=True)
