@@ -19,7 +19,7 @@ TOKEN_PREFIX = "ius_"
 @dataclass
 class _Session:
     username: str
-    password_enc: bytes
+    password_enc: bytes | None  # None = SSO session, runs via Impala delegation
     created_at: float
     expires_at: float
     last_used: float
@@ -46,8 +46,17 @@ class SessionStore:
             self._sessions[_hash(token)] = s
         return token, s.expires_at
 
-    def resolve(self, token: str) -> tuple[str, str, float] | None:
-        """Return (username, password, expires_at) or None if missing/expired."""
+    def create_delegated(self, username: str, ttl_seconds: int) -> tuple[str, float]:
+        """Session for a user already authenticated by CAI SSO. Holds no password."""
+        token = TOKEN_PREFIX + secrets.token_urlsafe(32)
+        now = time.time()
+        with self._lock:
+            self._purge(now)
+            self._sessions[_hash(token)] = _Session(username, None, now, now + ttl_seconds, now)
+        return token, now + ttl_seconds
+
+    def resolve(self, token: str) -> tuple[str, str | None, float] | None:
+        """Return (username, password, expires_at) or None if missing/expired. password None = delegated."""
         now = time.time()
         with self._lock:
             s = self._sessions.get(_hash(token or ""))
@@ -57,7 +66,8 @@ class SessionStore:
                 del self._sessions[_hash(token)]
                 return None
             s.last_used = now
-        return s.username, self._fernet.decrypt(s.password_enc).decode(), s.expires_at
+        password = self._fernet.decrypt(s.password_enc).decode() if s.password_enc else None
+        return s.username, password, s.expires_at
 
     def revoke(self, token: str) -> bool:
         with self._lock:
