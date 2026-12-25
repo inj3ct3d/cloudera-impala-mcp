@@ -8,6 +8,7 @@ Browser (end user, behind CAI SSO):
 MCP server (machine-to-machine, needs X-Gateway-Key):
     POST /api/whoami   {token}
     POST /api/execute  {token, sql}   -> runs as the token's user
+    POST /api/catalog/{search,tables,lineage,access}   -> Atlas / Ranger, read-only, reduced to that user
 
 Workflow app front proxy (cai/run_app_sso.py, needs X-Issuer-Key, a DIFFERENT secret from the MCP's):
     POST /api/issue    {username}     -> short-lived token for a user CAI SSO already authenticated
@@ -25,6 +26,7 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 from .backends import AuthError, get_backend
+from .catalog import Catalog, CatalogError, NotConfigured
 from .sessions import LoginRateLimiter, SessionStore
 from .sql_guard import QueryRejected, check_read_only
 
@@ -46,6 +48,7 @@ store = SessionStore(
 )
 limiter = LoginRateLimiter()
 _backend = None
+catalog = Catalog()
 
 
 def backend():
@@ -225,6 +228,58 @@ def execute(body: ExecuteBody):
         raise HTTPException(422, f"Query failed: {e}")
     log.info("query ok user=%s rows=%d %.2fs sql=%r", user, result["row_count"], time.time() - t0, sql[:500])
     return {"username": user, **result}
+
+
+class CatalogBody(TokenBody):
+    keywords: str = ""
+    database: str = ""
+    table: str = ""
+
+
+def _catalog(action: str, body: CatalogBody, call):
+    """Run a catalog lookup; every visibility check inside runs in Impala as the token's user."""
+    user, password, _ = _resolve(body.token)
+
+    def run(sql: str):
+        if password is None:
+            return backend().run_as(user, sql, 100_000)
+        return backend().run(user, password, sql, 100_000)
+
+    t0 = time.time()
+    try:
+        result = call(user, run)
+    except NotConfigured as e:
+        raise HTTPException(503, str(e))
+    except (CatalogError, QueryRejected) as e:
+        log.info("catalog %s failed user=%s err=%s", action, user, e)
+        raise HTTPException(422, str(e))
+    except AuthError:
+        raise HTTPException(503, "Impala rejected the account used for the permission check.")
+    except Exception as e:
+        log.exception("catalog %s error user=%s", action, user)
+        raise HTTPException(500, f"Catalog lookup failed ({type(e).__name__}). See the gateway log.")
+    log.info("catalog %s ok user=%s %.2fs", action, user, time.time() - t0)
+    return result
+
+
+@app.post("/api/catalog/search", dependencies=[Depends(require_gateway_key)])
+def catalog_search(body: CatalogBody):
+    return _catalog("search", body, lambda u, run: catalog.search(u, body.keywords, body.database, run))
+
+
+@app.post("/api/catalog/tables", dependencies=[Depends(require_gateway_key)])
+def catalog_tables(body: CatalogBody):
+    return _catalog("tables", body, lambda u, run: catalog.tables(u, body.table, run))
+
+
+@app.post("/api/catalog/lineage", dependencies=[Depends(require_gateway_key)])
+def catalog_lineage(body: CatalogBody):
+    return _catalog("lineage", body, lambda u, run: catalog.lineage(u, body.table, run))
+
+
+@app.post("/api/catalog/access", dependencies=[Depends(require_gateway_key)])
+def catalog_access(body: CatalogBody):
+    return _catalog("access", body, lambda u, run: catalog.access(u, body.table, run))
 
 
 def main():

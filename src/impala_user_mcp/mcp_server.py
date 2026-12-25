@@ -110,6 +110,53 @@ def execute_query(session_token: str, query: str) -> str:
     return _call("/api/execute", {"token": session_token, "sql": query})
 
 
+@mcp.tool()
+def search_catalog(session_token: str, keywords: str, database: str = "") -> str:
+    """FIRST STEP for a data question: find tables in the Atlas catalog by business terms.
+
+    Returns: definitions (official formula, filters, exclusions, date basis - follow them exactly),
+    tables the end user can access with all columns, and joins (how to connect those tables).
+    Normally enough to write the SQL without describe_table.
+
+    session_token: the end user's Impala session token (starts with 'ius_').
+    keywords: metric, subject and period words from the question, comma separated, max 5.
+        Example: "약정금액,고객,지난달,순위"
+    database: optional, limits the search to one database.
+    """
+    return _call("/api/catalog/search", {"token": session_token, "keywords": keywords, "database": database})
+
+
+@mcp.tool()
+def get_table_catalog(session_token: str, tables: str) -> str:
+    """Atlas details (description, owner, columns, tags, glossary terms) of known tables.
+
+    session_token: the end user's Impala session token (starts with 'ius_').
+    tables: 'db.table', comma separated, max 5.
+    """
+    return _call("/api/catalog/tables", {"token": session_token, "table": tables})
+
+
+@mcp.tool()
+def get_table_lineage(session_token: str, table: str) -> str:
+    """Where a table's data comes from and which tables use it (Atlas lineage).
+
+    session_token: the end user's Impala session token (starts with 'ius_').
+    table: one 'db.table'.
+    """
+    return _call("/api/catalog/lineage", {"token": session_token, "table": table})
+
+
+@mcp.tool()
+def get_my_access(session_token: str, table: str) -> str:
+    """Ranger policies that apply to the end user on one table: allowed / denied actions, masking, row filter.
+
+    Use it when the user asks about permissions, or to explain a permission error or masked values.
+    session_token: the end user's Impala session token (starts with 'ius_').
+    table: one 'db.table'.
+    """
+    return _call("/api/catalog/access", {"token": session_token, "table": table})
+
+
 def main():
     transport = os.getenv("MCP_TRANSPORT", "stdio")
     print(f"Starting Impala Per-User MCP Server (transport={transport})", file=sys.stderr)  # stdout is the protocol
