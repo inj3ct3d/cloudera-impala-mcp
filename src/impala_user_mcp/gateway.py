@@ -19,7 +19,9 @@ import html
 import logging
 import os
 import re
+import threading
 import time
+from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse
@@ -58,7 +60,14 @@ def backend():
     return _backend
 
 
-app = FastAPI(title="Impala Per-User Login Gateway", docs_url=None, redoc_url=None)
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    if os.getenv("ATLAS_URL"):
+        threading.Thread(target=catalog.warm, daemon=True).start()  # keep all of Atlas in memory from the start
+    yield
+
+
+app = FastAPI(title="Impala Per-User Login Gateway", docs_url=None, redoc_url=None, lifespan=_lifespan)
 
 
 # ---------------------------------------------------------------- HTML pages
